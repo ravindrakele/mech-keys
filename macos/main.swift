@@ -256,6 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var tap: CFMachPort?
     var retryTimer: Timer?
+    var requestedAccess = false
+    var lastAllowed: Bool?
     var downKeys = Set<Int>()
 
     var enabled: Bool { get { defaults.object(forKey: "enabled") as? Bool ?? true } set { defaults.set(newValue, forKey: "enabled"); refreshMenu() } }
@@ -283,7 +285,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func installTap() {
         if tap != nil { return }
-        if !CGPreflightListenEventAccess() { CGRequestListenEventAccess() }
+        let allowed = CGPreflightListenEventAccess()
+        if allowed != lastAllowed { NSLog("MechKeys: Input Monitoring allowed=\(allowed)"); lastAllowed = allowed }
+        if !allowed {
+            // macOS hands out a listener even without permission and then never delivers a key to it, so wait
+            // for the real permission. It may also refuse to show its own prompt (seen: denied with reason 5,
+            // no dialog), so explain how to turn it on.
+            if !requestedAccess {
+                requestedAccess = true
+                CGRequestListenEventAccess()
+                showPermissionHelp()
+            }
+            scheduleRetry()
+            refreshMenu()
+            return
+        }
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
@@ -292,16 +308,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             app.handle(type: type, event: event)
             return Unmanaged.passUnretained(event)
         }, userInfo: refcon)
+        NSLog("MechKeys: keyboard listener \(tap != nil ? "started" : "could not start")")
         if let tap {
             let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             retryTimer?.invalidate(); retryTimer = nil
-        } else if retryTimer == nil {
-            // Permission not granted yet: keep retrying so it starts working right after the user allows it.
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.installTap() }
+        } else {
+            scheduleRetry()
         }
         refreshMenu()
+    }
+
+    /// Checks again every 2 seconds, so sounds start right after the user allows MechKeys.
+    func scheduleRetry() {
+        if retryTimer == nil {
+            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.installTap() }
+        }
+    }
+
+    func showPermissionHelp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Allow MechKeys to hear your typing"
+        alert.informativeText = "MechKeys needs Input Monitoring to know when a key goes down. It only reads which key moved, never what you type.\n\nClick Open Settings, then turn on MechKeys. If it is not in the list, drag MechKeys from the Finder window into it. Sounds start a few seconds later."
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn { openPrivacy() }
     }
 
     func handle(type: CGEventType, event: CGEvent) {
@@ -429,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openPrivacy() {
         CGRequestListenEventAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) // ready to drag into the list
     }
 
     // MARK: Self test (plays a typing sequence without the event tap)

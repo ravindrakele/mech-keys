@@ -1,0 +1,112 @@
+name: Release
+
+# Push a tag like v1.0.0 to build MechKeys for macOS, Windows and Linux, test each on a real machine
+# of that OS, and publish a GitHub Release. Pull requests and manual runs build and test only.
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.0.0-dev' }}
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build universal app
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: macos/build.sh
+      - name: Self-test
+        run: build/MechKeys.app/Contents/MacOS/MechKeys --selftest | tee selftest.log && grep -q "selftest done" selftest.log
+      - name: Package
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  windows-linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Cross-compile Windows and Linux (x64 + arm64)
+        run: scripts/build-native.sh all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native
+          path: build/native/MechKeys-*
+
+  linux-test:
+    needs: windows-linux-build
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: native
+      - name: Self-test
+        run: |
+          bin=./MechKeys-${VERSION#v}-linux-${{ matrix.arch }}
+          chmod +x "$bin"
+          "$bin" --version
+          "$bin" --selftest | tee selftest.log
+          grep -q "selftest done" selftest.log
+
+  windows-test:
+    needs: windows-linux-build
+    strategy:
+      matrix:
+        include:
+          - { runner: windows-2025, arch: x64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: native
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $ver = $env:VERSION -replace '^v', ''
+          $exe = ".\MechKeys-$ver-windows-${{ matrix.arch }}.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput selftest.log
+          Get-Content selftest.log
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path selftest.log -Pattern 'selftest done' -Quiet)) { exit 1 }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, linux-test, windows-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum MechKeys-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          awk '/^## /{n++; next} n==1' ../CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" MechKeys-* SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "MechKeys $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

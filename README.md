@@ -4,27 +4,29 @@
 
 <h1 align="center">MechKeys</h1>
 
-<p align="center"><b>Real mechanical keyboard sounds for macOS, Windows and Linux.<br>One small file, under 2 MB, with every sound built in.</b></p>
+<p align="center"><b>Real mechanical keyboard sounds for macOS, Windows and Linux.<br>One small file, about 2 MB, with every sound built in.</b></p>
 
 MechKeys plays recordings of real mechanical switches when you press and release keys. Your laptop keyboard starts sounding like a Cherry MX Blue, a Holy Panda or an IBM Model M.
 
 |               | Download size | What you get                          |
 |---------------|---------------|---------------------------------------|
-| macOS         | ~1.2 MB       | Menu bar app, Apple Silicon + Intel   |
-| Windows       | ~0.7 MB       | Single `.exe`, system tray app        |
-| Linux         | ~0.6 MB       | Single binary, runs on X11 and Wayland |
+| macOS         | ~2 MB         | Menu bar app, Apple Silicon + Intel   |
+| Windows       | ~1.5 MB       | Single `.exe`, system tray app        |
+| Linux         | ~1.4 MB       | Single binary, runs on X11 and Wayland |
 
 ## Features
 
-- **Real recordings, not synthesized clicks.** 13 switches recorded on real keyboards.
-- **Sounds like a whole keyboard.** Each row has its own sound, and Space, Enter and Backspace have theirs, for both press and release.
+- **Real recordings, not synthesized clicks.** 15 switches recorded on real keyboards.
+- **Every key sounds like itself.** Six switches are recorded key by key: all 104 keys have their own press and release. The other 9 have a sound per keyboard row plus Space, Enter and Backspace, and each key gets its own fixed tone.
 - **Never the same click twice.** Small random changes in pitch and volume, and keys on the left sound slightly left.
 - **Feels right.** Holding a key clicks once, like a real switch. Modifier keys click too.
 - **Tiny and native.** No Electron, no installer, no runtime to install. All sounds are preloaded, so there is no delay.
 
 ### Switches included
 
-Cherry MX Blue · Cherry MX Brown · Cherry MX Black · NovelKeys Cream · Holy Panda · Gateron Black Ink · Gateron Red Ink · Kailh Box Navy · Turquoise Tealios · Alpaca · SKCM Blue Alps · Topre · IBM Buckling Spring
+**Every key recorded:** Cherry MX Blue · Cherry MX Brown · Cherry MX Black · Cherry MX Red · Topre Purple Hybrid · EG Oreo
+
+**Classic:** NovelKeys Cream · Holy Panda · Gateron Black Ink · Gateron Red Ink · Kailh Box Navy · Turquoise Tealios · Alpaca · SKCM Blue Alps · IBM Buckling Spring
 
 ## Install
 
@@ -105,7 +107,13 @@ scripts/build-native.sh linux      # or just one OS
 
 ## Add your own switch sounds
 
-Add a folder to `Sounds/` and rebuild:
+**Per-key packs** use the [Mechvibes](https://mechvibes.com) V2 format: a folder with `config.json` and one audio file, where `definitions` maps each key (`KeyA`, `Space`, `ShiftLeft`, ...) to `{"timing": [[press_start_ms, press_end_ms], [release_start_ms, release_end_ms]]}`. To shrink a Mechvibes pack to just the sounds it uses:
+
+```sh
+python3 -I scripts/import_mechvibes.py path/to/mechvibes-pack Sounds/my-pack "My Pack" "Author"
+```
+
+**Classic packs** are a folder in `Sounds/` like this:
 
 ```
 myswitch/
@@ -125,7 +133,8 @@ Missing special keys fall back to the generic sound for that row.
 
 ## Credits
 
-- Switch recordings from [kbsim](https://github.com/tplai/kbsim) by Thomas Lai, MIT ([`Sounds/LICENSE-kbsim.txt`](Sounds/LICENSE-kbsim.txt)).
+- Classic switch recordings from [kbsim](https://github.com/tplai/kbsim) by Thomas Lai, MIT ([`Sounds/LICENSE-kbsim.txt`](Sounds/LICENSE-kbsim.txt)).
+- Per-key switch recordings converted from the built-in packs of [Mechvibes](https://github.com/hainguyents13/mechvibes) by Hai Nguyen, MIT ([`Sounds/LICENSE-mechvibes.txt`](Sounds/LICENSE-mechvibes.txt)).
 - Audio on Windows and Linux by [miniaudio](https://github.com/mackron/miniaudio) by David Reid, public domain or MIT-0 ([`third_party/miniaudio/LICENSE`](third_party/miniaudio/LICENSE)).
 
 ## License

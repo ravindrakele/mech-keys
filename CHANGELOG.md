@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0
+
+- Every key has its own sound. Six new per-key switches recorded key by key: Cherry MX Blue, Brown, Black and Red, Topre Purple Hybrid and EG Oreo. Each key plays its own press and release recording, 104 keys per switch.
+- Cherry MX Blue, Brown, Black and Topre are now per-key only (the old one-sound-per-row versions are gone). If you had picked one, MechKeys switches you to its per-key version.
+- The 9 classic switches now give every key its own fixed tone, the way keys at different spots on a real keyboard sound slightly different.
+- MechKeys reads the Mechvibes sound pack format (config.json with per-key timings), the base for loading community packs next.
+- Mac sounds now decode with the same engine as Windows and Linux, so timing is identical everywhere.
+
 ## v1.0.0
 
 First release.

@@ -1,10 +1,30 @@
 #!/usr/bin/env python3
-"""Turns Sounds/<pack>/{press,release}/*.mp3 into a C file so the Windows and Linux builds are a single file.
+"""Turns Sounds/ into a C file so the Windows and Linux builds are a single file.
+
+Classic packs: Sounds/<pack>/{press,release}/*.mp3 (one sound per keyboard row plus special keys).
+Per-key packs: Sounds/<pack>/config.json + audio (Mechvibes V2 "single" format: one file, a [start, end] ms
+slice per key). Their timings are written as C tables keyed by Linux evdev key code.
 
 Usage: python3 scripts/embed_sounds.py Sounds build/sounds_data.c
 """
+import json
 import os
 import sys
+
+# Mechvibes key names (web KeyboardEvent.code) to Linux evdev codes (the core's key codes).
+EVDEV = {"Escape": 1, "Minus": 12, "Equal": 13, "Backspace": 14, "Tab": 15, "BracketLeft": 26, "BracketRight": 27,
+         "Enter": 28, "ControlLeft": 29, "Semicolon": 39, "Quote": 40, "Backquote": 41, "ShiftLeft": 42, "Backslash": 43,
+         "Comma": 51, "Period": 52, "Slash": 53, "ShiftRight": 54, "NumpadMultiply": 55, "AltLeft": 56, "Space": 57,
+         "CapsLock": 58, "NumLock": 69, "ScrollLock": 70, "Numpad7": 71, "Numpad8": 72, "Numpad9": 73,
+         "NumpadSubtract": 74, "Numpad4": 75, "Numpad5": 76, "Numpad6": 77, "NumpadAdd": 78, "Numpad1": 79,
+         "Numpad2": 80, "Numpad3": 81, "Numpad0": 82, "NumpadDecimal": 83, "F11": 87, "F12": 88, "NumpadEnter": 96,
+         "ControlRight": 97, "NumpadDivide": 98, "PrintScreen": 99, "AltRight": 100, "Home": 102, "ArrowUp": 103,
+         "PageUp": 104, "ArrowLeft": 105, "ArrowRight": 106, "End": 107, "ArrowDown": 108, "PageDown": 109,
+         "Insert": 110, "Delete": 111, "Pause": 119, "MetaLeft": 125, "MetaRight": 126, "ContextMenu": 127}
+EVDEV.update({f"Digit{d}": (11 if d == 0 else d + 1) for d in range(10)})
+EVDEV.update({f"F{i}": 58 + i for i in range(1, 11)})
+for start, row in ((16, "QWERTYUIOP"), (30, "ASDFGHJKL"), (44, "ZXCVBNM")):
+    EVDEV.update({f"Key{c}": start + i for i, c in enumerate(row)})
 
 AUDIO_EXT = {".mp3", ".wav"}
 
@@ -16,9 +36,23 @@ def c_string(s: str) -> str:
 def main(src: str, out: str) -> None:
     entries = []
     blobs = []
+    slices = []  # (pack, evdev code, press start, press end, release start, release end) in ms
     for pack in sorted(os.listdir(src)):
         pack_dir = os.path.join(src, pack)
         if not os.path.isdir(pack_dir):
+            continue
+        cfg_path = os.path.join(pack_dir, "config.json")
+        if os.path.exists(cfg_path):
+            cfg = json.load(open(cfg_path, encoding="utf-8"))
+            defs = cfg.get("definitions") or cfg.get("defs") or {}
+            idx = len(blobs)
+            blobs.append(open(os.path.join(pack_dir, cfg.get("audio_file") or cfg["sound"]), "rb").read())
+            entries.append((pack, cfg.get("name") or pack, 2, "KEYED", idx, len(blobs[idx])))
+            for key, v in sorted(defs.items()):
+                t = v.get("timing", [])
+                if key in EVDEV and t:
+                    r = t[1] if len(t) > 1 else [0, 0]
+                    slices.append((pack, key, EVDEV[key], t[0][0], t[0][1], r[0], r[1]))
             continue
         name_file = os.path.join(pack_dir, "name.txt")
         name = open(name_file, encoding="utf-8").read().strip() if os.path.exists(name_file) else pack
@@ -33,7 +67,7 @@ def main(src: str, out: str) -> None:
                 data = open(os.path.join(kind_dir, fname), "rb").read()
                 idx = len(blobs)
                 blobs.append(data)
-                entries.append((pack, name or pack, kind, stem.upper(), idx, len(data)))
+                entries.append((pack, name or pack, int(kind == "release"), stem.upper(), idx, len(data)))
 
     if not entries:
         sys.exit(f"no sounds found in {src}")
@@ -52,9 +86,14 @@ def main(src: str, out: str) -> None:
         f.write(f"\nconst int mk_sound_file_count = {len(entries)};\n")
         f.write("const mk_sound_file mk_sound_files[] = {\n")
         for pack, name, kind, stem, idx, size in entries:
-            f.write(f"  {{{c_string(pack)}, {c_string(name)}, {int(kind == 'release')}, {c_string(stem)}, blob_{idx}, {size}}},\n")
+            f.write(f"  {{{c_string(pack)}, {c_string(name)}, {kind}, {c_string(stem)}, blob_{idx}, {size}}},\n")
         f.write("};\n")
-    print(f"embedded {len(entries)} sounds, {sum(map(len, blobs)) // 1024} KB")
+        f.write(f"\nconst int mk_key_slice_count = {len(slices)};\n")
+        f.write("const mk_key_slice mk_key_slices[] = {\n")
+        for pack, key, code, ps, pe, rs, re_ in slices:
+            f.write(f"  {{{c_string(pack)}, {c_string(key)}, {code}, {float(ps)!r}f, {float(pe)!r}f, {float(rs)!r}f, {float(re_)!r}f}},\n")
+        f.write("  {0, 0, 0, 0, 0, 0, 0}\n};\n")
+    print(f"embedded {len(entries)} sounds and {len(slices)} per-key slices, {sum(map(len, blobs)) // 1024} KB")
 
 
 if __name__ == "__main__":

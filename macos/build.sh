@@ -16,7 +16,11 @@ rm -rf "$APP" build/obj
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/obj
 
 for arch in arm64 x86_64; do
-  swiftc -O -swift-version 5 -target "$arch-apple-macos13" macos/main.swift -o "build/obj/MechKeys-$arch"
+  # miniaudio decoder (C) for exact per-key slicing; Swift calls it through decode.h.
+  clang -Os -w -ffunction-sections -fdata-sections -target "$arch-apple-macos13" -c macos/decode.c -o "build/obj/decode-$arch.o"
+  swiftc -O -swift-version 5 -target "$arch-apple-macos13" -import-objc-header macos/decode.h \
+    macos/main.swift "build/obj/decode-$arch.o" -Xlinker -dead_strip -o "build/obj/MechKeys-$arch"
+  strip -x "build/obj/MechKeys-$arch"
 done
 lipo -create build/obj/MechKeys-arm64 build/obj/MechKeys-x86_64 -output "$APP/Contents/MacOS/MechKeys"
 rm -rf build/obj

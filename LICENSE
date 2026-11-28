@@ -22,4 +22,6 @@ SOFTWARE.
 
 The switch recordings in Sounds/ are from kbsim by Thomas Lai and are
 distributed under their own MIT license, see Sounds/LICENSE-kbsim.txt.
+The per-key packs in Sounds/ (those with a config.json) are converted from the
+built-in packs of Mechvibes by Hai Nguyen, MIT, see Sounds/LICENSE-mechvibes.txt.
 miniaudio in third_party/miniaudio is public domain or MIT-0, see its LICENSE.

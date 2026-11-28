@@ -94,8 +94,9 @@ static void set_startup(int on) {
 /* Windows scan code (set 1) to Linux evdev code, which the shared core uses. Plain keys are identical;
  * extended (E0-prefixed) keys need a table. */
 static int scan_to_evdev(DWORD scan, int extended) {
-    if (!extended) return (int)scan;
+    if (!extended) return scan == 0x45 ? 119 : (int)scan; /* the hook reports Pause as plain 0x45 */
     switch (scan) {
+    case 0x45: return 69;  /* num lock (extended 0x45 in the hook) */
     case 0x1C: return 96;  /* keypad enter */
     case 0x1D: return 97;  /* right ctrl */
     case 0x35: return 98;  /* keypad / */
@@ -186,7 +187,7 @@ static void on_command(int id) {
     else if (id == ID_ABOUT) {
         wchar_t text[512], ver[32];
         MultiByteToWideChar(CP_UTF8, 0, mk_version(), -1, ver, 32);
-        swprintf(text, 512, L"MechKeys %ls\n\nReal mechanical keyboard sounds.\nSwitch recordings from kbsim by Thomas Lai (MIT).\n\n"
+        swprintf(text, 512, L"MechKeys %ls\n\nReal mechanical keyboard sounds.\nSwitch recordings from kbsim by Thomas Lai (MIT)\nand Mechvibes by Hai Nguyen (MIT).\n\n"
                             L"MechKeys only sees which key position moved, never what you type.", ver);
         MessageBoxW(g_hwnd, text, L"About MechKeys", MB_OK | MB_ICONINFORMATION);
     } else if (id >= ID_VOLUME_BASE && id < ID_VOLUME_BASE + 5) {

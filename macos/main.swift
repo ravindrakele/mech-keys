@@ -60,13 +60,44 @@ let modifierBits: [Int: UInt64] = [
 
 // MARK: - Sound pack
 
+// Mechvibes key names (web KeyboardEvent.code) to Mac virtual keycodes (ANSI).
+let mechvibesKeys: [String: Int] = [
+    "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7, "KeyC": 8, "KeyV": 9,
+    "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15, "KeyY": 16, "KeyT": 17, "Digit1": 18, "Digit2": 19,
+    "Digit3": 20, "Digit4": 21, "Digit6": 22, "Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+    "Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32, "BracketLeft": 33, "KeyI": 34, "KeyP": 35,
+    "Enter": 36, "KeyL": 37, "KeyJ": 38, "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42, "Comma": 43,
+    "Slash": 44, "KeyN": 45, "KeyM": 46, "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51,
+    "Escape": 53, "MetaRight": 54, "MetaLeft": 55, "ShiftLeft": 56, "CapsLock": 57, "AltLeft": 58, "ControlLeft": 59,
+    "ShiftRight": 60, "AltRight": 61, "ControlRight": 62, "NumpadDecimal": 65, "NumpadMultiply": 67, "NumpadAdd": 69,
+    "NumLock": 71, "NumpadDivide": 75, "NumpadEnter": 76, "NumpadSubtract": 78, "NumpadEqual": 81, "Numpad0": 82,
+    "Numpad1": 83, "Numpad2": 84, "Numpad3": 85, "Numpad4": 86, "Numpad5": 87, "Numpad6": 88, "Numpad7": 89,
+    "Numpad8": 91, "Numpad9": 92, "F5": 96, "F6": 97, "F7": 98, "F3": 99, "F8": 100, "F9": 101, "F11": 103,
+    "PrintScreen": 105, "ScrollLock": 107, "F10": 109, "ContextMenu": 110, "F12": 111, "Pause": 113, "Insert": 114,
+    "Home": 115, "PageUp": 116, "Delete": 117, "F4": 118, "End": 119, "F2": 120, "PageDown": 121, "F1": 122,
+    "ArrowLeft": 123, "ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+]
+
+struct KeySounds { var press: AVAudioPCMBuffer?; var release: AVAudioPCMBuffer? }
+
 struct SoundPack {
     let id: String
     let name: String
-    var press: [String: AVAudioPCMBuffer] = [:]
+    var press: [String: AVAudioPCMBuffer] = [:]   // classic packs: one sound per row plus special keys
     var release: [String: AVAudioPCMBuffer] = [:]
+    var keyed: [Int: KeySounds] = [:]             // per-key packs: every key's own recording, by Mac keycode
+    var isPerKey: Bool { !keyed.isEmpty }
 
-    func pressBuffer(_ info: KeyInfo) -> AVAudioPCMBuffer? {
+    /// Keys (or halves) a per-key pack has no recording for (fn, F13+) borrow a similar key's sound,
+    /// separately for press and release.
+    private func keyedSound(_ code: Int, _ part: KeyPath<KeySounds, AVAudioPCMBuffer?>) -> AVAudioPCMBuffer? {
+        let standIn = [63: 59, 64: 122, 79: 122, 80: 122, 106: 122][code] ?? 38
+        return keyed[code]?[keyPath: part] ?? keyed[standIn]?[keyPath: part] ?? keyed.values.lazy.compactMap { $0[keyPath: part] }.first
+    }
+
+    func pressBuffer(_ code: Int) -> AVAudioPCMBuffer? {
+        if isPerKey { return keyedSound(code, \.press) }
+        let info = keyInfo(code)
         let generic = press["GENERIC_R\(info.row)"] ?? press["GENERIC_R2"] ?? press.values.first
         switch info.kind {
         case .space: return press["SPACE"] ?? generic
@@ -76,7 +107,9 @@ struct SoundPack {
         }
     }
 
-    func releaseBuffer(_ info: KeyInfo) -> AVAudioPCMBuffer? {
+    func releaseBuffer(_ code: Int) -> AVAudioPCMBuffer? {
+        if isPerKey { return keyedSound(code, \.release) }
+        let info = keyInfo(code)
         let generic = release["GENERIC"]
         switch info.kind {
         case .space: return release["SPACE"] ?? generic
@@ -89,26 +122,48 @@ struct SoundPack {
 
 let processingFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
 
+/// Decodes any supported file to mono 44.1 kHz samples with miniaudio (exact timing, no MP3 encoder delay).
+func decodeSamples(_ url: URL) -> [Float]? {
+    var frames: UInt64 = 0
+    guard let pcm = mk_decode_file(url.path, &frames) else { return nil }
+    defer { mk_decode_free(pcm) }
+    return Array(UnsafeBufferPointer(start: pcm, count: Int(frames)))
+}
+
+func makeBuffer(_ samples: ArraySlice<Float>) -> AVAudioPCMBuffer? {
+    guard !samples.isEmpty, let b = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: AVAudioFrameCount(samples.count)) else { return nil }
+    b.frameLength = AVAudioFrameCount(samples.count)
+    samples.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+    return b
+}
+
 func loadBuffer(_ url: URL) -> AVAudioPCMBuffer? {
-    guard let file = try? AVAudioFile(forReading: url),
-          let src = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                     frameCapacity: AVAudioFrameCount(file.length)),
-          (try? file.read(into: src)) != nil else { return nil }
-    if src.format == processingFormat { return src }
-    // Normalise every sample to one format so any voice can play any buffer.
-    guard let conv = AVAudioConverter(from: src.format, to: processingFormat) else { return nil }
-    let ratio = processingFormat.sampleRate / src.format.sampleRate
-    let cap = AVAudioFrameCount(Double(src.frameLength) * ratio) + 1024
-    guard let dst = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: cap) else { return nil }
-    var fed = false
-    var err: NSError?
-    conv.convert(to: dst, error: &err) { _, status in
-        if fed { status.pointee = .endOfStream; return nil }
-        fed = true
-        status.pointee = .haveData
-        return src
+    decodeSamples(url).flatMap { makeBuffer($0[...]) }
+}
+
+/// Loads a Mechvibes-format pack (config.json + one audio file with a [start, end] ms slice per key).
+func loadPerKeyPack(_ dir: URL, id: String) -> SoundPack? {
+    guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let defs = (cfg["definitions"] ?? cfg["defs"]) as? [String: Any],
+          let audioName = (cfg["audio_file"] ?? cfg["sound"]) as? String,
+          let samples = decodeSamples(dir.appendingPathComponent(audioName)) else { return nil }
+    var pack = SoundPack(id: id, name: (cfg["name"] as? String) ?? id)
+    var slices: [String: AVAudioPCMBuffer] = [:] // keys that share a slice share one buffer
+    func slice(_ t: Any) -> AVAudioPCMBuffer? {
+        guard let r = t as? [Double], r.count == 2 else { return nil }
+        let key = "\(r[0])-\(r[1])"
+        if let b = slices[key] { return b }
+        let a = max(0, min(samples.count, Int(r[0] * 44.1))), b = max(a, min(samples.count, Int(r[1] * 44.1)))
+        let buf = makeBuffer(samples[a..<b])
+        slices[key] = buf
+        return buf
     }
-    return err == nil ? dst : nil
+    for (name, value) in defs {
+        guard let code = mechvibesKeys[name], let timing = (value as? [String: Any])?["timing"] as? [Any], !timing.isEmpty else { continue }
+        pack.keyed[code] = KeySounds(press: slice(timing[0]), release: timing.count > 1 ? slice(timing[1]) : nil)
+    }
+    return pack.keyed.isEmpty ? nil : pack
 }
 
 func loadPacks(from root: URL) -> [SoundPack] {
@@ -117,18 +172,34 @@ func loadPacks(from root: URL) -> [SoundPack] {
     var packs: [SoundPack] = []
     for dir in dirs where (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
         let id = dir.lastPathComponent
+        if fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) {
+            if let p = loadPerKeyPack(dir, id: id) { packs.append(p) }
+            continue
+        }
         let name = (try? String(contentsOf: dir.appendingPathComponent("name.txt"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? id
         var pack = SoundPack(id: id, name: name.isEmpty ? id : name)
         for (sub, keyPath) in [("press", \SoundPack.press), ("release", \SoundPack.release)] {
             let files = (try? fm.contentsOfDirectory(at: dir.appendingPathComponent(sub), includingPropertiesForKeys: nil)) ?? []
-            for f in files where ["mp3", "wav", "m4a", "aif", "aiff", "caf"].contains(f.pathExtension.lowercased()) {
+            for f in files where ["mp3", "wav", "flac"].contains(f.pathExtension.lowercased()) {
                 if let b = loadBuffer(f) { pack[keyPath: keyPath][f.deletingPathExtension().lastPathComponent.uppercased()] = b }
             }
         }
         if !pack.press.isEmpty { packs.append(pack) }
     }
-    return packs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    // Per-key recordings first, then the classic packs, each alphabetical.
+    return packs.sorted { ($0.isPerKey ? 0 : 1, $0.name.lowercased()) < ($1.isPerKey ? 0 : 1, $1.name.lowercased()) }
+}
+
+/// Pitch for one press. Classic packs reuse one recording per row, so each key gets its own fixed tone
+/// (as keys at different spots on a plate do) plus a little variation; per-key packs only get the variation.
+func keyPitch(_ code: Int, perKey: Bool) -> Float {
+    let jitter = Float.random(in: -0.006...0.006)
+    if perKey { return 1 + jitter }
+    var h = UInt32(truncatingIfNeeded: code &+ 1) &* 2654435761
+    h ^= h >> 15
+    let fixed = (Float(h % 1000) / 1000 - 0.5) * 0.07 // about plus or minus 3.5%
+    return 1 + fixed + jitter
 }
 
 // MARK: - Audio engine (voice pool for overlapping, low-latency playback)
@@ -163,13 +234,12 @@ final class SoundEngine {
         for v in voices where !v.player.isPlaying { v.player.play() }
     }
 
-    func play(_ buffer: AVAudioPCMBuffer, pan: Float, gain: Float = 1) {
+    func play(_ buffer: AVAudioPCMBuffer, pan: Float, gain: Float = 1, pitch: Float = 1) {
         if !engine.isRunning { start() }
         let v = voices[next]
         next = (next + 1) % voices.count
-        // Small random variation so repeated keys never sound like the same sample twice.
-        v.speed.rate = Float.random(in: 0.97...1.03)
-        v.mix.outputVolume = volume * gain * Float.random(in: 0.85...1.0)
+        v.speed.rate = pitch
+        v.mix.outputVolume = volume * gain * Float.random(in: 0.88...1.0)
         v.mix.pan = pan
         v.player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
         if !v.player.isPlaying { v.player.play() }
@@ -186,6 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var tap: CFMachPort?
     var retryTimer: Timer?
+    var requestedAccess = false
+    var lastAllowed: Bool?
     var downKeys = Set<Int>()
 
     var enabled: Bool { get { defaults.object(forKey: "enabled") as? Bool ?? true } set { defaults.set(newValue, forKey: "enabled"); refreshMenu() } }
@@ -196,7 +268,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audio = SoundEngine()
         audio.volume = defaults.float(forKey: "volume")
         if let root = Bundle.main.resourceURL?.appendingPathComponent("Sounds") { packs = loadPacks(from: root) }
-        current = packs.first { $0.id == defaults.string(forKey: "pack") } ?? packs.first
+        // Switches from 1.0 that were replaced by per-key recordings keep the user's choice.
+        let legacy = ["mxblue": "mxblue-pbt", "mxbrown": "mxbrown-pbt", "mxblack": "mxblack-pbt", "topre": "topre-purple"]
+        let saved = defaults.string(forKey: "pack").map { legacy[$0] ?? $0 }
+        current = packs.first { $0.id == saved } ?? packs.first { $0.id == "cream" } ?? packs.first
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.menu = NSMenu()
@@ -210,7 +285,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func installTap() {
         if tap != nil { return }
-        if !CGPreflightListenEventAccess() { CGRequestListenEventAccess() }
+        let allowed = CGPreflightListenEventAccess()
+        if allowed != lastAllowed { NSLog("MechKeys: Input Monitoring allowed=\(allowed)"); lastAllowed = allowed }
+        if !allowed {
+            // macOS hands out a listener even without permission and then never delivers a key to it, so wait
+            // for the real permission. It may also refuse to show its own prompt (seen: denied with reason 5,
+            // no dialog), so explain how to turn it on.
+            if !requestedAccess {
+                requestedAccess = true
+                CGRequestListenEventAccess()
+                showPermissionHelp()
+            }
+            scheduleRetry()
+            refreshMenu()
+            return
+        }
         let mask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
@@ -219,16 +308,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             app.handle(type: type, event: event)
             return Unmanaged.passUnretained(event)
         }, userInfo: refcon)
+        NSLog("MechKeys: keyboard listener \(tap != nil ? "started" : "could not start")")
         if let tap {
             let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             retryTimer?.invalidate(); retryTimer = nil
-        } else if retryTimer == nil {
-            // Permission not granted yet: keep retrying so it starts working right after the user allows it.
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.installTap() }
+        } else {
+            scheduleRetry()
         }
         refreshMenu()
+    }
+
+    /// Checks again every 2 seconds, so sounds start right after the user allows MechKeys.
+    func scheduleRetry() {
+        if retryTimer == nil {
+            retryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.installTap() }
+        }
+    }
+
+    func showPermissionHelp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Allow MechKeys to hear your typing"
+        alert.informativeText = "MechKeys needs Input Monitoring to know when a key goes down. It only reads which key moved, never what you type.\n\nClick Open Settings, then turn on MechKeys. If it is not in the list, drag MechKeys from the Finder window into it. Sounds start a few seconds later."
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn { openPrivacy() }
     }
 
     func handle(type: CGEventType, event: CGEvent) {
@@ -236,31 +342,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
-        guard enabled, let pack = current else { return }
+        guard enabled, current != nil else { return }
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
-        let info = keyInfo(code)
         switch type {
         case .keyDown:
             if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return } // held key: a real switch clicks once
             downKeys.insert(code)
-            if let b = pack.pressBuffer(info) { audio.play(b, pan: info.pan) }
+            playKey(code, down: true)
         case .keyUp:
             downKeys.remove(code)
-            if releaseSounds, let b = pack.releaseBuffer(info) { audio.play(b, pan: info.pan, gain: 0.8) }
+            if releaseSounds { playKey(code, down: false) }
         case .flagsChanged:
-            if code == 57 { // caps lock reports one event per physical press
-                if let b = pack.pressBuffer(info) { audio.play(b, pan: info.pan) }
-                return
-            }
+            if code == 57 { playKey(code, down: true); return } // caps lock reports one event per physical press
             guard let bit = modifierBits[code] else { return }
             let isDown = event.flags.rawValue & bit != 0
-            if isDown {
-                if let b = pack.pressBuffer(info) { audio.play(b, pan: info.pan) }
-            } else if releaseSounds, let b = pack.releaseBuffer(info) {
-                audio.play(b, pan: info.pan, gain: 0.8)
-            }
+            if isDown { playKey(code, down: true) } else if releaseSounds { playKey(code, down: false) }
         default: break
         }
+    }
+
+    /// Plays one key's press or release from the current pack, panned by its position on the keyboard.
+    func playKey(_ code: Int, down: Bool) {
+        guard let pack = current, let b = down ? pack.pressBuffer(code) : pack.releaseBuffer(code) else { return }
+        audio.play(b, pan: keyInfo(code).pan, gain: down ? 1 : 0.8, pitch: keyPitch(code, perKey: pack.isPerKey))
     }
 
     // MARK: Menu
@@ -296,10 +400,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(sliderItem)
 
         menu.addItem(.separator())
-        let switchesLabel = NSMenuItem(title: "Switch", action: nil, keyEquivalent: "")
-        switchesLabel.isEnabled = false
-        menu.addItem(switchesLabel)
         for (i, p) in packs.enumerated() {
+            if i == 0 || p.isPerKey != packs[i - 1].isPerKey {
+                if i > 0 { menu.addItem(.separator()) }
+                let header = NSMenuItem(title: p.isPerKey ? "Every key recorded" : "Classic switches", action: nil, keyEquivalent: "")
+                header.isEnabled = false
+                menu.addItem(header)
+            }
             let it = item(p.name, #selector(selectPack(_:)))
             it.tag = i
             it.state = p.id == current?.id ? .on : .off
@@ -326,18 +433,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func volumeChanged(_ s: NSSlider) {
         audio.volume = Float(s.doubleValue)
         defaults.set(audio.volume, forKey: "volume")
-        if NSApp.currentEvent?.type == .leftMouseUp, let p = current, let b = p.pressBuffer(keyInfo(0)) {
-            audio.play(b, pan: 0) // preview the new level
-        }
+        if NSApp.currentEvent?.type == .leftMouseUp { playKey(38, down: true) } // preview the new level
     }
 
     @objc func selectPack(_ sender: NSMenuItem) {
         current = packs[sender.tag]
         defaults.set(current?.id, forKey: "pack")
         refreshMenu()
-        if let p = current {
-            if let b = p.pressBuffer(keyInfo(0)) { audio.play(b, pan: 0) }
-        }
+        playKey(38, down: true)
     }
 
     @objc func toggleLogin() {
@@ -351,7 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
-            .credits: NSAttributedString(string: "Switch recordings from kbsim by Thomas Lai (MIT).",
+            .credits: NSAttributedString(string: "Switch recordings from kbsim by Thomas Lai (MIT) and Mechvibes by Hai Nguyen (MIT).",
                                          attributes: [.font: NSFont.systemFont(ofSize: 11)]),
         ])
     }
@@ -359,32 +462,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openPrivacy() {
         CGRequestListenEventAccess()
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")!)
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) // ready to drag into the list
     }
 
     // MARK: Self test (plays a typing sequence without the event tap)
 
-    func selfTest() {
-        print("packs loaded: \(packs.count)")
-        for p in packs { print("  \(p.id) [\(p.name)] press=\(p.press.count) release=\(p.release.count)") }
-        // Every pack must resolve a press and release sound for every row and special key.
-        let probe = [53, 12, 0, 6, 59, 49, 36, 51, 76, 115]
-        let broken = packs.filter { p in probe.contains { p.pressBuffer(keyInfo($0)) == nil || p.releaseBuffer(keyInfo($0)) == nil } }
-        if packs.isEmpty || !broken.isEmpty {
-            print("selftest FAILED: \(packs.isEmpty ? "no packs" : broken.map(\.id).joined(separator: ", "))")
-            exit(1)
+    /// Per-key packs: A, S, Space and Left Shift must play exactly the samples their config points at.
+    func checkPerKeyMapping(_ p: SoundPack) -> [String] {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Sounds/\(p.id)"),
+              let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let defs = cfg["definitions"] as? [String: Any], let audio = cfg["audio_file"] as? String,
+              let samples = decodeSamples(dir.appendingPathComponent(audio)) else { return ["\(p.id): cannot reread pack"] }
+        var errors: [String] = []
+        for (name, code) in [("KeyA", 0), ("KeyS", 1), ("Space", 49), ("ShiftLeft", 56)] {
+            guard let t = ((defs[name] as? [String: Any])?["timing"] as? [[Double]])?.first,
+                  let b = p.pressBuffer(code) else { errors.append("\(p.id): \(name) missing"); continue }
+            let a = Int(t[0] * 44.1), e = min(samples.count, Int(t[1] * 44.1))
+            let got = Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
+            if got != Array(samples[a..<e]) { errors.append("\(p.id): \(name) plays the wrong recording") }
         }
-        // "hello world" + Enter, shift, Backspace, through every pack lookup path.
+        return errors
+    }
+
+    func selfTest() {
+        print("packs loaded: \(packs.count), current: \(current?.id ?? "none")")
+        for p in packs {
+            let distinct = Set(p.keyed.values.compactMap { $0.press.map(ObjectIdentifier.init) }).count
+            print("  \(p.id) [\(p.name)] " + (p.isPerKey ? "per-key: \(p.keyed.count) keys, \(distinct) distinct press sounds"
+                                                         : "press=\(p.press.count) release=\(p.release.count)"))
+        }
+        // Every pack must resolve a press and release for every key on the layout (fn included), plus keypad Enter, Home, Forward Delete.
+        let probe = layoutRows.flatMap { $0.1 } + [76, 115, 117]
+        var failed = packs.isEmpty ? ["no packs"] : []
+        for p in packs {
+            let missing = probe.filter { p.pressBuffer($0) == nil || p.releaseBuffer($0) == nil }
+            if !missing.isEmpty { failed.append("\(p.id) has no sound for keys \(missing)") }
+            // Per-key packs must really differ per key: A and L must not share one recording.
+            if p.isPerKey, let a = p.pressBuffer(0), let l = p.pressBuffer(37), a === l { failed.append("\(p.id): A and L share a sound") }
+            if p.isPerKey { failed += checkPerKeyMapping(p) }
+        }
+        // Classic packs: the fixed per-key tone must be stable for a key and differ between keys.
+        let tones = [0, 37, 49].map { c in (0..<20).map { _ in keyPitch(c, perKey: false) } }
+        if tones.contains(where: { ($0.max()! - $0.min()!) > 0.013 }) { failed.append("per-key tone is not stable") }
+        if Set(tones.map { Int(($0.reduce(0, +) / 20) * 1000) }).count < 3 { failed.append("keys do not get different tones") }
+        if !failed.isEmpty { print("selftest FAILED: " + failed.joined(separator: "; ")); exit(1) }
+
+        // "hello world" + Enter, shift, Backspace, played through every pack.
         let seq = [4, 14, 37, 37, 31, 49, 13, 31, 15, 37, 2, 36, 56, 51]
         var t = 0.3
-        for code in seq {
-            let info = keyInfo(code)
-            DispatchQueue.main.asyncAfter(deadline: .now() + t) { [self] in
-                if let b = current?.pressBuffer(info) { audio.play(b, pan: info.pan) }
+        for p in packs {
+            for code in seq {
+                DispatchQueue.main.asyncAfter(deadline: .now() + t) { [self] in current = p; playKey(code, down: true) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + t + 0.05) { [self] in current = p; playKey(code, down: false) }
+                t += 0.03
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + t + 0.07) { [self] in
-                if let b = current?.releaseBuffer(info) { audio.play(b, pan: info.pan, gain: 0.8) }
-            }
-            t += 0.13
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + t + 0.5) { print("selftest done"); NSApp.terminate(nil) }
     }

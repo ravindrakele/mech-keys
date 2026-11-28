@@ -84,12 +84,20 @@ typedef struct {
     const char *id, *name;
     char press[8][96];
     char release[4][96];
+    /* Per-key packs: every key's own press and release, as index + 1 into g_slices (0 = none). */
+    int per_key;
+    const float *keyed_pcm;
+    ma_uint64 keyed_frames;
+    short key_press[MK_MAX_CODE];
+    short key_release[MK_MAX_CODE];
 } pack;
 
 static pack g_packs[MK_MAX_PACKS];
 static int g_pack_count;
 static void *g_pcm[1024];
 static int g_pcm_count;
+static char g_slices[4096][48]; /* registered names of per-key slices */
+static int g_slice_count;
 
 static int press_slot(const char *n) {
     if (!strncmp(n, "GENERIC_R", 9) && n[9] >= '0' && n[9] <= '4' && !n[10]) return n[9] - '0';
@@ -107,14 +115,26 @@ static int release_slot(const char *n) {
     return -1;
 }
 
-static const char *pick_press(const pack *p, key_info k) {
+#define KEY_J 36 /* a mid-board key: the stand-in for keys a per-key pack has no recording of */
+
+static const char *keyed(const short *table, int code) {
+    int i = table[code] ? table[code] : table[KEY_J];
+    for (int c = 0; !i && c < MK_MAX_CODE; c++) i = table[c];
+    return i ? g_slices[i - 1] : NULL;
+}
+
+static const char *pick_press(const pack *p, int code) {
+    if (p->per_key) return keyed(p->key_press, code);
+    key_info k = g_keys[code];
     const char *generic = p->press[k.row][0] ? p->press[k.row] : p->press[2][0] ? p->press[2] : NULL;
     if (!generic) for (int i = 0; i < 5 && !generic; i++) if (p->press[i][0]) generic = p->press[i];
     int special = k.kind == KIND_SPACE ? 5 : k.kind == KIND_ENTER ? 6 : k.kind == KIND_BACKSPACE ? 7 : -1;
     return special >= 0 && p->press[special][0] ? p->press[special] : generic;
 }
 
-static const char *pick_release(const pack *p, key_info k) {
+static const char *pick_release(const pack *p, int code) {
+    if (p->per_key) return keyed(p->key_release, code);
+    key_info k = g_keys[code];
     int special = k.kind == KIND_SPACE ? 1 : k.kind == KIND_ENTER ? 2 : k.kind == KIND_BACKSPACE ? 3 : -1;
     if (special >= 0 && p->release[special][0]) return p->release[special];
     return p->release[0][0] ? p->release[0] : NULL;
@@ -141,6 +161,20 @@ static float rnd(float lo, float hi) {
     return lo + (hi - lo) * (float)(g_rng & 0xFFFFFF) / (float)0xFFFFFF;
 }
 
+/* Registers [start_ms, end_ms) of a per-key pack's audio under a name and returns its index + 1 (0 if empty). */
+static short register_slice(ma_resource_manager *rm, const pack *p, float start_ms, float end_ms) {
+    ma_uint64 a = (ma_uint64)(start_ms * MK_RATE / 1000.0f), b = (ma_uint64)(end_ms * MK_RATE / 1000.0f);
+    if (b > p->keyed_frames) b = p->keyed_frames;
+    if (b <= a) return 0;
+    char name[48]; /* pack index, not id: ids may share a prefix */
+    snprintf(name, sizeof name, "p%d/k/%llu-%llu", (int)(p - g_packs), (unsigned long long)a, (unsigned long long)b);
+    for (int i = 0; i < g_slice_count; i++) if (!strcmp(g_slices[i], name)) return (short)(i + 1);
+    if (g_slice_count == (int)(sizeof g_slices / sizeof *g_slices)) return 0;
+    if (ma_resource_manager_register_decoded_data(rm, name, p->keyed_pcm + a, b - a, ma_format_f32, 1, MK_RATE) != MA_SUCCESS) return 0;
+    memcpy(g_slices[g_slice_count], name, sizeof name);
+    return (short)(++g_slice_count);
+}
+
 static int load_packs(ma_resource_manager *rm) {
     ma_decoder_config dc = ma_decoder_config_init(ma_format_f32, 1, MK_RATE);
     for (int i = 0; i < mk_sound_file_count; i++) {
@@ -154,7 +188,7 @@ static int load_packs(ma_resource_manager *rm) {
             g_packs[pi].id = f->pack_id;
             g_packs[pi].name = f->pack_name;
         }
-        int slot = f->is_release ? release_slot(f->name) : press_slot(f->name);
+        int slot = f->is_release == 2 ? 0 : f->is_release ? release_slot(f->name) : press_slot(f->name);
         if (slot < 0 || g_pcm_count == (int)(sizeof g_pcm / sizeof *g_pcm)) continue;
 
         ma_uint64 frames = 0;
@@ -162,6 +196,13 @@ static int load_packs(ma_resource_manager *rm) {
         if (ma_decode_memory(f->data, f->size, &dc, &frames, &pcm) != MA_SUCCESS || frames == 0) {
             if (pcm) ma_free(pcm, NULL); /* a zero-frame decode still allocates */
             mk_log("warning: could not decode %s/%s/%s", f->pack_id, f->is_release ? "release" : "press", f->name);
+            continue;
+        }
+        if (f->is_release == 2) { /* per-key pack audio: sliced below, kept whole */
+            g_packs[pi].per_key = 1;
+            g_packs[pi].keyed_pcm = pcm;
+            g_packs[pi].keyed_frames = frames;
+            g_pcm[g_pcm_count++] = pcm;
             continue;
         }
         char *dst = f->is_release ? g_packs[pi].release[slot] : g_packs[pi].press[slot];
@@ -173,11 +214,21 @@ static int load_packs(ma_resource_manager *rm) {
         }
         g_pcm[g_pcm_count++] = pcm;
     }
+    /* Per-key packs: register each key's slice as a view into the pack audio (no copy). Keys that share a
+     * slice share one registration. */
+    for (int i = 0; i < mk_key_slice_count; i++) {
+        const mk_key_slice *ks = &mk_key_slices[i];
+        int pi = mk_pack_find(ks->pack_id);
+        if (pi < 0 || !g_packs[pi].keyed_pcm || ks->code < 0 || ks->code >= MK_MAX_CODE) continue;
+        g_packs[pi].key_press[ks->code] = register_slice(rm, &g_packs[pi], ks->press_start, ks->press_end);
+        g_packs[pi].key_release[ks->code] = register_slice(rm, &g_packs[pi], ks->release_start, ks->release_end);
+    }
     /* Packs without any press sound are useless; drop them. */
     int kept = 0;
     for (int i = 0; i < g_pack_count; i++) {
         int has = 0;
         for (int s = 0; s < 5; s++) has |= g_packs[i].press[s][0] != 0;
+        for (int c = 0; c < MK_MAX_CODE && !has; c++) has |= g_packs[i].key_press[c] != 0;
         if (has) g_packs[kept++] = g_packs[i];
     }
     g_pack_count = kept;
@@ -209,6 +260,8 @@ void mk_uninit(void) {
         for (int s = 0; s < 8; s++) if (g_packs[i].press[s][0]) ma_resource_manager_unregister_data(rm, g_packs[i].press[s]);
         for (int s = 0; s < 4; s++) if (g_packs[i].release[s][0]) ma_resource_manager_unregister_data(rm, g_packs[i].release[s]);
     }
+    for (int i = 0; i < g_slice_count; i++) ma_resource_manager_unregister_data(rm, g_slices[i]);
+    g_slice_count = 0;
     ma_engine_uninit(&g_engine);
     for (int i = 0; i < g_pcm_count; i++) ma_free(g_pcm[i], NULL);
     g_pcm_count = 0;
@@ -216,7 +269,17 @@ void mk_uninit(void) {
     g_engine_ready = 0;
 }
 
-static void play(const char *name, float pan, float gain) {
+/* Pitch for one press. Classic packs reuse one recording per row, so each key gets its own fixed tone (as keys
+ * at different spots on a plate do) plus a little variation; per-key packs only get the variation. */
+static float key_pitch(int code, int per_key) {
+    float jitter = rnd(-0.006f, 0.006f);
+    if (per_key) return 1.0f + jitter;
+    unsigned int h = (unsigned int)(code + 1) * 2654435761u;
+    h ^= h >> 15;
+    return 1.0f + ((float)(h % 1000) / 1000.0f - 0.5f) * 0.07f + jitter;
+}
+
+static void play(const char *name, float pan, float gain, float pitch) {
     if (!g_engine_ready || !name) return;
     /* Prefer a voice that has finished; otherwise cut the oldest one. */
     int v = -1;
@@ -229,8 +292,8 @@ static void play(const char *name, float pan, float gain) {
     if (g_voice_live[v]) { ma_sound_uninit(&g_voices[v]); g_voice_live[v] = 0; }
     if (ma_sound_init_from_file(&g_engine, name, MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, NULL, &g_voices[v]) != MA_SUCCESS) return;
     g_voice_live[v] = 1;
-    ma_sound_set_pitch(&g_voices[v], rnd(0.97f, 1.03f));
-    ma_sound_set_volume(&g_voices[v], g_volume * gain * rnd(0.85f, 1.0f));
+    ma_sound_set_pitch(&g_voices[v], pitch);
+    ma_sound_set_volume(&g_voices[v], g_volume * gain * rnd(0.88f, 1.0f));
     ma_sound_set_pan(&g_voices[v], pan);
     ma_sound_start(&g_voices[v]);
     g_plays++;
@@ -240,6 +303,9 @@ int mk_pack_count(void) { return g_pack_count; }
 const char *mk_pack_id(int i) { return i >= 0 && i < g_pack_count ? g_packs[i].id : ""; }
 const char *mk_pack_name(int i) { return i >= 0 && i < g_pack_count ? g_packs[i].name : ""; }
 int mk_pack_find(const char *id) {
+    /* Switches from 1.0 that were replaced by per-key recordings, so saved settings and --switch still work. */
+    static const char *legacy[][2] = {{"mxblue", "mxblue-pbt"}, {"mxbrown", "mxbrown-pbt"}, {"mxblack", "mxblack-pbt"}, {"topre", "topre-purple"}};
+    for (size_t l = 0; id && l < sizeof legacy / sizeof *legacy; l++) if (!strcmp(id, legacy[l][0])) id = legacy[l][1];
     for (int i = 0; id && i < g_pack_count; i++) if (!strcmp(g_packs[i].id, id)) return i;
     return -1;
 }
@@ -259,16 +325,16 @@ void mk_key(int code, int down, unsigned long long now_ms) {
         g_last_down[code] = now_ms;
         if (repeat) return; /* a held key clicks once, like a real switch */
         g_held[code] = 1;
-        if (g_enabled) play(pick_press(p, k), k.pan, 1.0f);
+        if (g_enabled) play(pick_press(p, code), k.pan, 1.0f, key_pitch(code, p->per_key));
     } else {
         int was_held = g_held[code];
         g_held[code] = 0;
-        if (was_held && g_enabled && g_release_on) play(pick_release(p, k), k.pan, 0.8f);
+        if (was_held && g_enabled && g_release_on) play(pick_release(p, code), k.pan, 0.8f, key_pitch(code, p->per_key));
     }
 }
 
 void mk_preview(void) {
-    if (g_pack_count) play(pick_press(&g_packs[g_current_pack], g_keys[30]), 0.0f, 1.0f);
+    if (g_pack_count) play(pick_press(&g_packs[g_current_pack], KEY_J), 0.0f, 1.0f, 1.0f);
 }
 
 /* ---------- self-test ---------- */
@@ -297,9 +363,37 @@ int mk_selftest(void) {
         int presses = 0, releases = 0;
         for (int s = 0; s < 8; s++) presses += g_packs[i].press[s][0] != 0;
         for (int s = 0; s < 4; s++) releases += g_packs[i].release[s][0] != 0;
-        mk_log("  %s [%s] press=%d release=%d", g_packs[i].id, g_packs[i].name, presses, releases);
+        if (g_packs[i].per_key) {
+            int keys = 0;
+            for (int c = 0; c < MK_MAX_CODE; c++) keys += g_packs[i].key_press[c] != 0;
+            mk_log("  %s [%s] per-key: %d keys", g_packs[i].id, g_packs[i].name, keys);
+            /* Different keys must really play different recordings. */
+            if (pick_press(&g_packs[i], 30) == pick_press(&g_packs[i], 38)) {
+                mk_log("  FAIL %s: A and L share one sound", g_packs[i].id);
+                failed = 1;
+            }
+            /* Ground truth, independent of the generated tables: these keys (Linux evdev codes) must play the
+             * slice the pack's config gives under the key's Mechvibes name. */
+            static const struct { const char *name; int code; } check[] = {{"KeyA", 30}, {"KeyS", 31}, {"Space", 57}, {"ShiftLeft", 42}};
+            for (size_t c = 0; c < sizeof check / sizeof *check; c++) {
+                const mk_key_slice *ks = NULL;
+                for (int x = 0; x < mk_key_slice_count; x++)
+                    if (mk_key_slices[x].pack_id && !strcmp(mk_key_slices[x].pack_id, g_packs[i].id) && !strcmp(mk_key_slices[x].key_name, check[c].name)) ks = &mk_key_slices[x];
+                const char *got = pick_press(&g_packs[i], check[c].code);
+                const char *slash = got ? strchr(got, '/') : NULL;
+                char want[32];
+                if (ks) snprintf(want, sizeof want, "/k/%llu-%llu", (unsigned long long)(ks->press_start * MK_RATE / 1000.0f),
+                                 (unsigned long long)(ks->press_end * MK_RATE / 1000.0f));
+                if (!ks || !slash || strcmp(slash, want)) {
+                    mk_log("  FAIL %s: %s plays the wrong recording", g_packs[i].id, check[c].name);
+                    failed = 1;
+                }
+            }
+        } else {
+            mk_log("  %s [%s] press=%d release=%d", g_packs[i].id, g_packs[i].name, presses, releases);
+        }
         for (size_t j = 0; j < sizeof probe / sizeof *probe; j++) {
-            if (!pick_press(&g_packs[i], g_keys[probe[j]]) || !pick_release(&g_packs[i], g_keys[probe[j]])) {
+            if (!pick_press(&g_packs[i], probe[j]) || !pick_release(&g_packs[i], probe[j])) {
                 mk_log("  FAIL %s: key %d has no sound", g_packs[i].id, probe[j]);
                 failed = 1;
             }
@@ -321,6 +415,19 @@ int mk_selftest(void) {
             if (b > peak) peak = b;
         }
         if (peak < 0.01f) { mk_log("  FAIL %s: mix is silent (peak %.4f)", g_packs[i].id, peak); failed = 1; }
+    }
+
+    /* Classic packs: each key's fixed tone must be stable for that key and differ between keys. */
+    {
+        static const int tone_keys[] = {30, 38, 57};
+        int bucket[3];
+        for (int k = 0; k < 3; k++) {
+            float lo = 9, hi = 0, sum = 0;
+            for (int r = 0; r < 20; r++) { float v = key_pitch(tone_keys[k], 0); lo = v < lo ? v : lo; hi = v > hi ? v : hi; sum += v; }
+            if (hi - lo > 0.013f) { mk_log("  FAIL tone for key %d is not stable", tone_keys[k]); failed = 1; }
+            bucket[k] = (int)(sum / 20 * 1000);
+        }
+        if (bucket[0] == bucket[1] || bucket[1] == bucket[2] || bucket[0] == bucket[2]) { mk_log("  FAIL keys do not get different tones"); failed = 1; }
     }
 
     /* Key repeat: held key clicks once; a press after a long silent gap counts as new (lost key-up). */
